@@ -1,0 +1,98 @@
+name: build-release
+
+# 공개 저장소(G6-io)에서 비공개 저장소(G6) 소스를 가져와 서명 빌드 후
+# 결과물을 비공개 저장소 릴리즈로 반환한다. 토큰은 시크릿 G6_TOKEN만 사용한다.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "릴리즈 버전 (예: v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/G6
+          token: ${{ secrets.G6_TOKEN }}
+          path: private
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Generate launcher icons (binary assets are generated, not stored)
+        working-directory: private
+        run: |
+          pip install --quiet pillow
+          python3 scripts/graphics.py
+
+      - name: Build web and sync Capacitor
+        working-directory: private
+        run: |
+          npm run build:web
+          npx cap sync android
+
+      - name: Decode upload keystore
+        working-directory: private
+        run: |
+          base64 -d keys/salesinfra-upload.jks.b64 > "$RUNNER_TEMP/salesinfra-upload.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/salesinfra-upload.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$(cat keys/keystore-password.txt)" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14"
+
+      - name: Build signed APK and AAB
+        working-directory: private/android
+        run: gradle :app:assembleRelease :app:bundleRelease --no-daemon
+
+      - name: Rename outputs
+        working-directory: private
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/SalesInfraStudio-${{ inputs.version }}.apk"
+          cp android/app/build/outputs/bundle/release/app-release.aab "out/SalesInfraStudio-${{ inputs.version }}.aab"
+          ls -lh out
+
+      - name: Publish release to private repo (latest only)
+        working-directory: private
+        env:
+          GH_TOKEN: ${{ secrets.G6_TOKEN }}
+        run: |
+          # 구버전 릴리즈 삭제 (최신본만 유지)
+          gh release list --repo tlsgusdlf33/G6 --limit 50 --json tagName -q '.[].tagName' | while read -r tag; do
+            if [ "$tag" != "${{ inputs.version }}" ]; then
+              gh release delete "$tag" --repo tlsgusdlf33/G6 --yes --cleanup-tag || true
+            fi
+          done
+          if gh release view "${{ inputs.version }}" --repo tlsgusdlf33/G6 >/dev/null 2>&1; then
+            gh release upload "${{ inputs.version }}" out/* --repo tlsgusdlf33/G6 --clobber
+          else
+            gh release create "${{ inputs.version }}" out/* --repo tlsgusdlf33/G6 \
+              --title "판매 인프라 스튜디오 ${{ inputs.version }}" \
+              --notes "서명 APK/AAB (Play App Signing 업로드 키 서명)"
+          fi
